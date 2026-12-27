@@ -10,6 +10,7 @@
   const statusBanner = document.getElementById("status-banner");
   const serverError = document.getElementById("server-error");
   const tokenInput = document.getElementById("download-token");
+  const cookiesInput = document.getElementById("cookies_file");
   const modeInputs = document.querySelectorAll('input[name="mode"]');
 
   let pollTimer = null;
@@ -96,7 +97,10 @@
         submitBtn.disabled = false;
         submitBtn.textContent = "Download Media";
         tokenInput.value = newToken();
-        showStatus("Download started. Server temporary files and cache are cleared immediately after transfer.");
+        if (cookiesInput) {
+          cookiesInput.value = "";
+        }
+        showStatus("Download started. Server temporary files, cookies, and cache are cleared immediately.");
       }
     }, 400);
   });

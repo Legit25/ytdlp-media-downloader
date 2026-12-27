@@ -160,6 +160,46 @@ select:focus {
   color: var(--muted);
 }
 
+.optional-panel {
+  margin: 0 0 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fafbfd;
+}
+
+.optional-panel summary {
+  padding: 11px 13px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.optional-panel[open] summary {
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+
+.optional-body {
+  padding: 12px 13px;
+}
+
+.optional-body label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.optional-body input[type="file"] {
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+}
+
 .notice {
   margin: 0 0 18px;
   padding: 10px 12px;
