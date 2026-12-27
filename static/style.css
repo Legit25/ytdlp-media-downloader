@@ -1,1 +1,239 @@
-/* placeholder */
+:root {
+  --bg: #f5f7fa;
+  --surface: #ffffff;
+  --border: #d5dce6;
+  --border-strong: #9fb0c4;
+  --text: #16202e;
+  --muted: #526071;
+  --primary: #1f4e79;
+  --primary-hover: #173d5f;
+  --primary-soft: #eef4fa;
+  --error-bg: #fdf2f2;
+  --error-border: #e5b4b4;
+  --error-text: #842029;
+  --status-bg: #f0f5fa;
+  --status-border: #bfd4e8;
+  --status-text: #1b4368;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.container {
+  max-width: 620px;
+  margin: 0 auto;
+  padding: 48px 20px 36px;
+}
+
+.header {
+  margin-bottom: 24px;
+}
+
+.eyebrow {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--primary);
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.subtitle {
+  margin: 0;
+  font-size: 14.5px;
+  color: var(--muted);
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 28px;
+  box-shadow: 0 1px 3px rgba(22, 32, 46, 0.05);
+}
+
+.field {
+  margin: 0 0 20px;
+  padding: 0;
+  border: 0;
+}
+
+.field > label,
+.field > legend {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+input[type="url"],
+select {
+  width: 100%;
+  padding: 11px 12px;
+  font: inherit;
+  font-size: 14.5px;
+  color: var(--text);
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+input[type="url"]:focus,
+select:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(31, 78, 121, 0.14);
+}
+
+.radio-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.radio-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  background: #ffffff;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.radio-card:hover {
+  border-color: var(--border-strong);
+}
+
+.radio-card:has(input:checked) {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.radio-card:has(input:focus-visible) {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.radio-card input[type="radio"] {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.radio-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.radio-desc {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.hint {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.notice {
+  margin: 0 0 18px;
+  padding: 10px 12px;
+  font-size: 13px;
+  color: #5c4308;
+  background: #fdf8eb;
+  border: 1px solid #ead8a6;
+  border-radius: 6px;
+}
+
+.alert {
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  font-size: 13.5px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+}
+
+.alert-error {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+
+.alert-status {
+  background: var(--status-bg);
+  border-color: var(--status-border);
+  color: var(--status-text);
+}
+
+.submit-btn {
+  width: 100%;
+  padding: 12px 16px;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--primary);
+  border: 1px solid var(--primary);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.submit-btn:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+
+.submit-btn:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.footer {
+  margin-top: 20px;
+  font-size: 12.5px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.footer p {
+  margin: 6px 0;
+}
+
+@media (max-width: 520px) {
+  .container {
+    padding: 28px 14px 24px;
+  }
+
+  .card {
+    padding: 20px;
+  }
+
+  .radio-grid {
+    grid-template-columns: 1fr;
+  }
+}
