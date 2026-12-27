@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+cookies*.txt
+
+# Local binaries & runtime artifacts
+tools/
+runtime/
+Settings/
+Downloads/
+Logs/
+Streaming/
+*.db
+*.sqlite*
+
+# Temporary / media files
+*.mp4
+*.mkv
+*.webm
+*.mp3
+*.m4a
+*.opus
+*.wav
+*.flac
+*.part
+*.ytdl
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

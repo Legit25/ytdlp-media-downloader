@@ -1,0 +1,14 @@
+__pycache__
+*.pyc
+.git
+.gitignore
+.env
+test_app.py
+README.md
+render.yaml
+*.mp4
+*.mkv
+*.webm
+*.mp3
+*.m4a
+*.opus

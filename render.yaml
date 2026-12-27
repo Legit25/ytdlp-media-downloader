@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: ytdlp-media-downloader
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MAX_FILESIZE_MB
+        value: "500"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "2"
+      - key: DOWNLOAD_TIMEOUT_SECONDS
+        value: "300"

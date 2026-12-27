@@ -1,0 +1,371 @@
+"""Unit and integration tests for the minimal yt-dlp web downloader."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import app as web_app
+import flask.testing
+
+# Bundled portable Python strips .dist-info metadata; seed Flask's cached string if needed.
+if not getattr(flask.testing, "_werkzeug_version", ""):
+    try:
+        flask.testing._get_werkzeug_version()
+    except Exception:
+        flask.testing._werkzeug_version = "3.0.0"
+
+
+class ValidationTests(unittest.TestCase):
+    def test_validate_public_url_rejects_unsafe_inputs(self):
+        bad_urls = [
+            "",
+            "ftp://example.com/file.mp4",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/video",
+            "https://example.com:8443/video",
+            "https://example.com/a\\b",
+            "https://example.com/video\nX-Injected: 1",
+            "http://localhost/video",
+            "http://sub.localhost/video",
+            "http://printer.local/video",
+            "http://127.0.0.1/video",
+            "http://10.0.0.1/video",
+            "http://172.16.5.4/video",
+            "http://192.168.1.10/video",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/video",
+            "http://[::ffff:127.0.0.1]/video",
+            "http://0.0.0.0/video",
+            "https://example.com/" + ("a" * 2100),
+        ]
+        for bad in bad_urls:
+            with self.subTest(url=bad[:60]):
+                with self.assertRaises(ValueError):
+                    web_app.validate_public_url(bad, resolve_dns=False)
+
+    def test_validate_public_url_blocks_private_dns_resolution(self):
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.25", 443))]
+        with mock.patch("app.socket.getaddrinfo", return_value=fake_info):
+            with self.assertRaises(ValueError):
+                web_app.validate_public_url("https://public.example/video", resolve_dns=True)
+
+    def test_validate_public_url_accepts_global_dns(self):
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with mock.patch("app.socket.getaddrinfo", return_value=fake_info):
+            url = web_app.validate_public_url("  https://example.com/watch?v=123  ", resolve_dns=True)
+        self.assertEqual(url, "https://example.com/watch?v=123")
+
+    def test_validate_options(self):
+        for q in (144, 240, 360, 480, 720, 1080, 1440):
+            self.assertEqual(web_app.validate_options("both", str(q), "best", True), ("both", q, "best"))
+            self.assertEqual(web_app.validate_options("video", str(q), "mp3", False), ("video", q, "best"))
+
+        self.assertEqual(web_app.validate_options("audio", "720", "best", False), ("audio", None, "best"))
+        self.assertEqual(web_app.validate_options("audio", "720", "mp3", True), ("audio", None, "mp3"))
+
+        with self.assertRaises(ValueError):
+            web_app.validate_options("audio", "720", "mp3", False)
+        with self.assertRaises(ValueError):
+            web_app.validate_options("both", "2160", "best", True)
+        with self.assertRaises(ValueError):
+            web_app.validate_options("both", "4320", "best", True)
+        with self.assertRaises(ValueError):
+            web_app.validate_options("video", "100", "best", True)
+        with self.assertRaises(ValueError):
+            web_app.validate_options("playlist", "720", "best", True)
+        with self.assertRaises(ValueError):
+            web_app.validate_options("audio", "720", "flac", True)
+
+    def test_filename_sanitization_and_redaction(self):
+        self.assertEqual(web_app.sanitize_title("CON"), "_CON")
+        self.assertEqual(web_app.sanitize_title('a/b\\c:d*e?"f<g>h|i'), "a b c d e f g h i")
+        self.assertEqual(web_app.build_download_filename("Clip", ".mp4", "both", 1080), "Clip [1080p].mp4")
+        self.assertEqual(web_app.build_download_filename("Clip", ".mp4", "video", 480), "Clip [video-only 480p].mp4")
+        self.assertEqual(web_app.build_download_filename("Song", ".mp3", "audio", None), "Song [audio].mp3")
+
+        header = web_app.build_content_disposition("Demo Video [720p].mp4")
+        self.assertTrue(header.startswith('attachment; filename="Demo Video [720p].mp4"'))
+
+        redacted = web_app.redact_error("failed https://secret.example/a?sig=1 cookie=abc /tmp/job_1/media.mp4")
+        self.assertNotIn("secret.example", redacted)
+        self.assertNotIn("cookie=abc", redacted)
+        self.assertNotIn("/tmp/job_1", redacted)
+
+
+class CommandBuilderTests(unittest.TestCase):
+    def test_format_selectors_and_ephemeral_flags(self):
+        job_dir = Path(tempfile.gettempdir()) / "unit_test_job_dir"
+        cmd = web_app.build_ytdlp_command(
+            ytdlp_cmd=["yt-dlp"],
+            url="https://example.com/watch?v=1",
+            mode="audio",
+            quality=None,
+            audio_format="mp3",
+            job_dir=job_dir,
+            ffmpeg_path="/usr/bin/ffmpeg",
+        )
+        for required_flag in (
+            "--ignore-config",
+            "--no-config-locations",
+            "--no-plugin-dirs",
+            "--no-cache-dir",
+            "--no-cookies",
+            "--no-cookies-from-browser",
+            "--no-playlist",
+            "--no-simulate",
+            "--max-filesize",
+            "--ffmpeg-location",
+            "-x",
+            "--audio-format",
+            "mp3",
+        ):
+            self.assertIn(required_flag, cmd)
+        self.assertEqual(cmd[-2:], ["--", "https://example.com/watch?v=1"])
+
+        self.assertIn("bv[height<=1440]", web_app.build_format_selector("video", 1440, True))
+        self.assertNotIn("+ba", web_app.build_format_selector("video", 720, True))
+        self.assertIn("+ba", web_app.build_format_selector("both", 720, True))
+        self.assertEqual(web_app.build_format_selector("both", 720, False), "b[height<=720]/b[width<=720]")
+        self.assertEqual(web_app.build_format_selector("audio", None, False), "ba/b")
+
+
+class EphemeralCleanupAndHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_root = Path(tempfile.mkdtemp(prefix="ytdlp_test_root_"))
+        self.orig_root = web_app.CACHE_ROOT
+        web_app.CACHE_ROOT = self.temp_root
+        self.app = web_app.create_app()
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        web_app.CACHE_ROOT = self.orig_root
+        shutil.rmtree(self.temp_root, ignore_errors=True)
+
+    def test_home_health_and_security_headers(self):
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        body = r.get_data(as_text=True)
+        for text in ("Video + Audio", "Video Only", "Audio Only", "144p", "720p", "1080p", "1440p"):
+            self.assertIn(text, body)
+        self.assertNotIn("2160p", body)
+        self.assertIn("no-store", r.headers.get("Cache-Control", ""))
+        self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(r.headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(r.headers.get("Referrer-Policy"), "no-referrer")
+        self.assertIn("script-src 'self'", r.headers.get("Content-Security-Policy", ""))
+
+        h = self.client.get("/health")
+        self.assertEqual(h.status_code, 200)
+        data = h.get_json()
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["storage_policy"], "ephemeral-immediate-delete")
+        self.assertEqual(data["active_downloads"], 0)
+
+    def test_invalid_download_returns_inline_error(self):
+        r = self.client.post(
+            "/download",
+            data={"url": "http://127.0.0.1/secret", "mode": "both", "quality": "720"},
+        )
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Private or local IP addresses are not allowed.", r.get_data(as_text=True))
+
+    def test_successful_stream_deletes_temp_dir_immediately(self):
+        created_dirs: list[Path] = []
+        payload = b"FAKE_MP4_DATA_" * 5000
+
+        def fake_run(url, mode, quality, audio_format, job_dir):
+            created_dirs.append(job_dir)
+            out_file = job_dir / "out" / "media.mp4"
+            out_file.write_bytes(payload)
+            # Simulate stray cache file inside job_dir.
+            (job_dir / ".cache" / "ytdlp.json").write_text("{}", encoding="utf-8")
+            (job_dir / "out" / "media.mp4.part").write_bytes(b"partial")
+            return out_file, "Test Video"
+
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with (
+            mock.patch("app.socket.getaddrinfo", return_value=fake_info),
+            mock.patch("app.find_ffmpeg_path", return_value="/usr/bin/ffmpeg"),
+            mock.patch("app.run_ytdlp_download", side_effect=fake_run),
+        ):
+            r = self.client.post(
+                "/download",
+                data={
+                    "url": "https://example.com/watch?v=1",
+                    "mode": "both",
+                    "quality": "1080",
+                    "download_token": "abcdef1234567890",
+                },
+                buffered=False,
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.headers["Content-Length"], str(len(payload)))
+            self.assertIn("Test Video [1080p].mp4", r.headers["Content-Disposition"])
+            self.assertIn("dl_done=abcdef1234567890", r.headers.get("Set-Cookie", ""))
+            self.assertEqual(len(created_dirs), 1)
+            self.assertTrue(created_dirs[0].exists())
+
+            received = r.get_data()
+            r.close()
+
+        self.assertEqual(received, payload)
+        self.assertFalse(created_dirs[0].exists(), "Temporary directory must be deleted immediately")
+        self.assertEqual(list(self.temp_root.iterdir()), [])
+        self.assertEqual(self.client.get("/health").get_json()["active_downloads"], 0)
+
+    def test_early_disconnect_deletes_temp_dir_immediately(self):
+        created_dirs: list[Path] = []
+        payload = b"X" * (600 * 1024)
+
+        def fake_run(url, mode, quality, audio_format, job_dir):
+            created_dirs.append(job_dir)
+            out_file = job_dir / "out" / "media.mp4"
+            out_file.write_bytes(payload)
+            return out_file, "Abort Test"
+
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with (
+            mock.patch("app.socket.getaddrinfo", return_value=fake_info),
+            mock.patch("app.run_ytdlp_download", side_effect=fake_run),
+        ):
+            r = self.client.post(
+                "/download",
+                data={"url": "https://example.com/v", "mode": "video", "quality": "720"},
+                buffered=False,
+            )
+            it = r.response
+            _first_chunk = next(it)
+            r.close()
+
+        self.assertEqual(len(created_dirs), 1)
+        self.assertFalse(created_dirs[0].exists())
+        self.assertEqual(self.client.get("/health").get_json()["active_downloads"], 0)
+
+    def test_failed_download_deletes_temp_dir_and_preserves_input(self):
+        created_dirs: list[Path] = []
+
+        def fake_fail(url, mode, quality, audio_format, job_dir):
+            created_dirs.append(job_dir)
+            (job_dir / "out" / "partial.part").write_bytes(b"123")
+            raise RuntimeError("No video-only stream is available at or below 1440p for this link.")
+
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with (
+            mock.patch("app.socket.getaddrinfo", return_value=fake_info),
+            mock.patch("app.run_ytdlp_download", side_effect=fake_fail),
+        ):
+            r = self.client.post(
+                "/download",
+                data={"url": "https://example.com/v", "mode": "video", "quality": "1440"},
+            )
+        self.assertEqual(r.status_code, 502)
+        text = r.get_data(as_text=True)
+        self.assertIn("No video-only stream is available", text)
+        self.assertIn("https://example.com/v", text)
+        self.assertEqual(len(created_dirs), 1)
+        self.assertFalse(created_dirs[0].exists())
+        self.assertEqual(self.client.get("/health").get_json()["active_downloads"], 0)
+
+    def test_stale_dir_sweep_respects_active_dir(self):
+        active = web_app.create_job_dir()
+        stale = self.temp_root / "job_stale_old"
+        stale.mkdir()
+        (stale / "leftover.mp4").write_bytes(b"old")
+        old_time = time.time() - 3600
+        os.utime(stale, (old_time, old_time))
+
+        try:
+            removed = web_app.sweep_stale_dirs(max_age_seconds=60)
+            self.assertEqual(removed, 1)
+            self.assertFalse(stale.exists())
+            self.assertTrue(active.exists())
+        finally:
+            web_app.remove_job_dir(active)
+        self.assertFalse(active.exists())
+
+    def test_concurrency_limit_returns_429(self):
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        # Drain all semaphore permits temporarily.
+        acquired = 0
+        while web_app._DOWNLOAD_SLOTS.acquire(blocking=False):
+            acquired += 1
+        try:
+            with mock.patch("app.socket.getaddrinfo", return_value=fake_info):
+                r = self.client.post(
+                    "/download",
+                    data={"url": "https://example.com/v", "mode": "audio", "audio_format": "best"},
+                )
+            self.assertEqual(r.status_code, 429)
+            self.assertIn("busy handling other downloads", r.get_data(as_text=True))
+        finally:
+            for _ in range(acquired):
+                web_app._DOWNLOAD_SLOTS.release()
+
+    def test_waitress_live_smoke(self):
+        """Start waitress on an ephemeral port, probe endpoints, then stop."""
+        import urllib.parse
+        import urllib.request
+        from waitress.server import create_server
+
+        created_dirs: list[Path] = []
+        payload = b"WAITRESS_STREAM_CHUNK_" * 4000
+
+        def fake_run(url, mode, quality, audio_format, job_dir):
+            created_dirs.append(job_dir)
+            out_file = job_dir / "out" / "media.mp4"
+            out_file.write_bytes(payload)
+            return out_file, "Live Test"
+
+        server = create_server(self.app, host="127.0.0.1", port=0, threads=4)
+        port = server.effective_port
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            with urllib.request.urlopen(base + "/health", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b'"status":"ok"', resp.read().replace(b" ", b""))
+            with urllib.request.urlopen(base + "/", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b"Media Downloader", resp.read())
+            with urllib.request.urlopen(base + "/static/style.css", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            with urllib.request.urlopen(base + "/static/app.js", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+
+            form = urllib.parse.urlencode(
+                {"url": "https://example.com/v", "mode": "both", "quality": "720"}
+            ).encode("utf-8")
+            req = urllib.request.Request(base + "/download", data=form, method="POST")
+            with (
+                mock.patch("app.validate_public_url", return_value="https://example.com/v"),
+                mock.patch("app.find_ffmpeg_path", return_value="/usr/bin/ffmpeg"),
+                mock.patch("app.run_ytdlp_download", side_effect=fake_run),
+            ):
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    data = resp.read()
+                    self.assertEqual(data, payload)
+                    self.assertIn("Live Test [720p].mp4", resp.headers.get("Content-Disposition", ""))
+            # Give waitress a brief tick to finish calling close() hook.
+            deadline = time.time() + 2.0
+            while created_dirs and created_dirs[0].exists() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(created_dirs), 1)
+            self.assertFalse(created_dirs[0].exists(), "Temp dir must be purged after waitress stream")
+        finally:
+            server.close()
+            thread.join(timeout=3)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
