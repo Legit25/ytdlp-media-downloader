@@ -42,6 +42,7 @@ ALLOWED_QUALITIES = (144, 240, 360, 480, 720, 1080, 1440)
 ALLOWED_AUDIO_FORMATS = ("best", "mp3", "m4a", "opus")
 
 MAX_URL_LENGTH = 2048
+MAX_COOKIES_BYTES = 512 * 1024  # 512 KiB max Netscape cookies.txt upload
 MAX_FILESIZE_MB = max(10, int(os.getenv("MAX_FILESIZE_MB", "500")))
 DOWNLOAD_TIMEOUT_SECONDS = max(30, int(os.getenv("DOWNLOAD_TIMEOUT_SECONDS", "300")))
 MAX_CONCURRENT_DOWNLOADS = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2")))
@@ -128,6 +129,32 @@ def create_job_dir() -> Path:
     return job_dir
 
 
+def _shred_file(path: Path) -> None:
+    """Overwrite a sensitive ephemeral file (e.g. cookies.txt) with zeros and unlink."""
+    try:
+        if not path.is_file():
+            return
+        size = path.stat().st_size
+        with path.open("r+b") as fh:
+            remaining = size
+            zero_block = b"\x00" * 65536
+            while remaining > 0:
+                chunk = min(remaining, len(zero_block))
+                fh.write(zero_block[:chunk])
+                remaining -= chunk
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+    except OSError:
+        pass
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def remove_job_dir(job_dir: Path) -> None:
     resolved = job_dir.resolve()
     root = CACHE_ROOT.resolve()
@@ -136,6 +163,8 @@ def remove_job_dir(job_dir: Path) -> None:
     except ValueError:
         return
     try:
+        # Shred any ephemeral cookies file before removing the directory tree.
+        _shred_file(resolved / "cookies.txt")
         shutil.rmtree(resolved, ignore_errors=True)
     finally:
         with _ACTIVE_LOCK:
@@ -159,6 +188,7 @@ def sweep_stale_dirs(max_age_seconds: int = STALE_DIR_MAX_AGE_SECONDS) -> int:
         try:
             age = now - child.stat().st_mtime
             if max_age_seconds == 0 or age >= max_age_seconds:
+                _shred_file(resolved / "cookies.txt")
                 shutil.rmtree(resolved, ignore_errors=True)
                 removed += 1
         except OSError:
@@ -310,17 +340,85 @@ def build_content_disposition(filename: str) -> str:
     return f'attachment; filename="{ascii_base}"; filename*=UTF-8\'\'{quote(filename)}'
 
 
+def validate_cookies_bytes(raw: bytes) -> bytes:
+    """Validate an optional Netscape-format cookies.txt upload."""
+    if not raw:
+        return b""
+    if len(raw) > MAX_COOKIES_BYTES:
+        raise ValueError("The cookies.txt file is too large (maximum 512 KB).")
+    if b"\x00" in raw:
+        raise ValueError("Invalid cookies file. Upload a plain-text Netscape cookies.txt file.")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Cookies file must be UTF-8 plain text (Netscape cookies.txt format).") from exc
+
+    has_header = False
+    valid_rows = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if "netscape http cookie file" in stripped.lower() or stripped.lower() == "# http cookie file":
+            has_header = True
+            continue
+        if stripped.startswith("#") and not stripped.startswith("#HttpOnly_"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7:
+            valid_rows += 1
+
+    if valid_rows == 0:
+        raise ValueError(
+            "No valid cookie entries found. Export cookies in Netscape cookies.txt format."
+        )
+    if not has_header:
+        # Normalize header so yt-dlp parses standard 7-column cookie rows reliably.
+        return ("# Netscape HTTP Cookie File\n" + text).encode("utf-8")
+    return raw
+
+
+def write_ephemeral_cookies(job_dir: Path, data: bytes) -> Path:
+    """Save validated cookies strictly inside job_dir with owner-only permissions."""
+    cookies_path = (job_dir / "cookies.txt").resolve()
+    cookies_path.relative_to(job_dir.resolve())
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(cookies_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+    except Exception:
+        _shred_file(cookies_path)
+        raise
+    try:
+        os.chmod(cookies_path, 0o600)
+    except OSError:
+        pass
+    return cookies_path
+
+
 def redact_error(message: str) -> str:
     """Strip URLs, headers, tokens, cookies, and internal filesystem paths."""
     text = str(message or "").strip()
     text = re.sub(r"https?://\S+", "[url]", text)
-    text = re.sub(r"(?i)(cookie|authorization|password|token|proxy)[:=]\s*\S+", "[redacted]", text)
+    text = re.sub(
+        r"(?i)(cookie|set-cookie|authorization|password|token|proxy|sapisid|login_info|hsid|ssid|sid)[:=]\s*\S+",
+        "[redacted]",
+        text,
+    )
     text = re.sub(r"[A-Za-z]:\\[^\s\"']+", "[path]", text)
     text = re.sub(r"/(?:tmp|var|home|app|usr|opt)/[^\s\"']+", "[path]", text)
     return text[:400]
 
 
-def friendly_ytdlp_error(stderr: str, stdout: str, mode: str, quality: Optional[int]) -> str:
+def friendly_ytdlp_error(
+    stderr: str,
+    stdout: str,
+    mode: str,
+    quality: Optional[int],
+    used_cookies: bool = False,
+) -> str:
     combined = (stderr + "\n" + stdout).lower()
     if "larger than max-filesize" in combined or "file is larger than" in combined:
         return f"This file exceeds the server's {MAX_FILESIZE_MB} MB limit. Try a lower resolution."
@@ -334,9 +432,23 @@ def friendly_ytdlp_error(stderr: str, stdout: str, mode: str, quality: Optional[
             return f"No stream is available at or below {quality}p for this link. Try another quality."
         return "The requested format is not available for this link."
     if "sign in to confirm" in combined or "not a bot" in combined:
-        return "The source site blocked this server request with a bot/sign-in check."
+        if used_cookies:
+            return (
+                "The source site still blocked the request with the uploaded cookies. "
+                "Your cookies.txt may be expired or missing the required session cookies."
+            )
+        return (
+            "The source site blocked this server request with a bot/sign-in check. "
+            "If the normal download does not work, expand 'Optional: Download with cookies' below "
+            "and attach a temporary cookies.txt file (it is deleted immediately after)."
+        )
     if "private video" in combined or "login" in combined or "members-only" in combined or "age-restricted" in combined:
-        return "This media requires sign-in or is restricted. Only public links are supported."
+        if used_cookies:
+            return "The uploaded cookies did not grant access to this media. Check that the cookies are current and authorized."
+        return (
+            "This media requires sign-in or is restricted. "
+            "You can optionally upload a temporary cookies.txt below for media your account can view."
+        )
     if "unsupported url" in combined:
         return "This URL is not supported by yt-dlp."
     if "video unavailable" in combined or "has been removed" in combined or "404" in combined:
@@ -393,16 +505,18 @@ def build_ytdlp_command(
     audio_format: str,
     job_dir: Path,
     ffmpeg_path: Optional[str],
+    cookies_path: Optional[Path] = None,
 ) -> list[str]:
     """Construct a safe argument list (never uses a shell)."""
     out_dir = job_dir / "out"
     has_ffmpeg = bool(ffmpeg_path)
+    cookie_args = ["--cookies", str(cookies_path)] if cookies_path is not None else ["--no-cookies"]
     cmd = list(ytdlp_cmd) + [
         "--ignore-config",
         "--no-config-locations",
         "--no-plugin-dirs",
         "--no-cache-dir",
-        "--no-cookies",
+        *cookie_args,
         "--no-cookies-from-browser",
         "--no-playlist",
         "--playlist-end", "1",
@@ -470,6 +584,7 @@ def run_ytdlp_download(
     quality: Optional[int],
     audio_format: str,
     job_dir: Path,
+    cookies_path: Optional[Path] = None,
 ) -> tuple[Path, str]:
     """Execute yt-dlp inside job_dir and return (output_file, title)."""
     ytdlp_cmd = find_ytdlp_cmd()
@@ -485,6 +600,7 @@ def run_ytdlp_download(
         audio_format=audio_format,
         job_dir=job_dir,
         ffmpeg_path=ffmpeg_path,
+        cookies_path=cookies_path,
     )
 
     # Trap any yt-dlp/ffmpeg scratch or cache files strictly inside job_dir.
@@ -523,7 +639,9 @@ def run_ytdlp_download(
     stderr = stderr_b.decode("utf-8", "replace")
 
     if proc.returncode != 0:
-        raise RuntimeError(friendly_ytdlp_error(stderr, stdout, mode, quality))
+        raise RuntimeError(
+            friendly_ytdlp_error(stderr, stdout, mode, quality, used_cookies=cookies_path is not None)
+        )
 
     title = "media"
     reported_path: Optional[Path] = None
@@ -585,7 +703,8 @@ def _resolve_output_file(out_dir: Path, reported_path: Optional[Path]) -> Option
 
 def create_app() -> Flask:
     app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = 16 * 1024  # 16 KiB max form payload
+    # Allow form fields plus an optional cookies.txt upload (validated <= 512 KB).
+    app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
     # Clean any leftovers from an earlier unclean shutdown.
     sweep_stale_dirs(max_age_seconds=0)
@@ -663,11 +782,16 @@ def create_app() -> Flask:
         safe_token = raw_token if re.fullmatch(r"[a-f0-9]{8,32}", raw_token) else ""
 
         has_ffmpeg = bool(find_ffmpeg_path())
+        cookies_bytes = b""
         try:
             url = validate_public_url(raw_url, resolve_dns=True)
             mode, quality, audio_format = validate_options(
                 raw_mode, raw_quality, raw_audio_fmt, has_ffmpeg=has_ffmpeg
             )
+            uploaded = request.files.get("cookies_file")
+            if uploaded and (uploaded.filename or "").strip():
+                raw_cookies = uploaded.read(MAX_COOKIES_BYTES + 1)
+                cookies_bytes = validate_cookies_bytes(raw_cookies)
         except ValueError as exc:
             return render_home(
                 error=str(exc),
@@ -713,14 +837,22 @@ def create_app() -> Flask:
 
         cleanup = make_cleanup_callback(job_dir, release_slot)
 
+        cookies_path: Optional[Path] = None
         try:
+            if cookies_bytes:
+                cookies_path = write_ephemeral_cookies(job_dir, cookies_bytes)
+                cookies_bytes = b""
             output_path, title = run_ytdlp_download(
                 url=url,
                 mode=mode,
                 quality=quality,
                 audio_format=audio_format,
                 job_dir=job_dir,
+                cookies_path=cookies_path,
             )
+            # Shred cookies immediately once yt-dlp exits, even before streaming finishes.
+            if cookies_path is not None:
+                _shred_file(cookies_path)
             file_size = output_path.stat().st_size
             file_handle = output_path.open("rb")
         except Exception as exc:

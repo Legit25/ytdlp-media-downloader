@@ -137,6 +137,40 @@ class CommandBuilderTests(unittest.TestCase):
         self.assertEqual(web_app.build_format_selector("both", 720, False), "b[height<=720]/b[width<=720]")
         self.assertEqual(web_app.build_format_selector("audio", None, False), "ba/b")
 
+        cookies_file = job_dir / "cookies.txt"
+        cmd_with_cookies = web_app.build_ytdlp_command(
+            ytdlp_cmd=["yt-dlp"],
+            url="https://example.com/watch?v=1",
+            mode="both",
+            quality=720,
+            audio_format="best",
+            job_dir=job_dir,
+            ffmpeg_path="/usr/bin/ffmpeg",
+            cookies_path=cookies_file,
+        )
+        self.assertIn("--cookies", cmd_with_cookies)
+        self.assertIn(str(cookies_file), cmd_with_cookies)
+        self.assertNotIn("--no-cookies", cmd_with_cookies)
+        self.assertIn("--no-cookies-from-browser", cmd_with_cookies)
+
+    def test_cookie_validation_rules(self):
+        sample = (
+            "# Netscape HTTP Cookie File\n"
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tvalue123\n"
+        ).encode("utf-8")
+        self.assertEqual(web_app.validate_cookies_bytes(sample), sample)
+
+        no_header = b".example.com\tTRUE\t/\tTRUE\t1900000000\tfoo\tbar\n"
+        normalized = web_app.validate_cookies_bytes(no_header)
+        self.assertTrue(normalized.startswith(b"# Netscape HTTP Cookie File\n"))
+
+        with self.assertRaises(ValueError):
+            web_app.validate_cookies_bytes(b"not a cookie file at all")
+        with self.assertRaises(ValueError):
+            web_app.validate_cookies_bytes(b"abc\x00def")
+        with self.assertRaises(ValueError):
+            web_app.validate_cookies_bytes(b"a" * (web_app.MAX_COOKIES_BYTES + 1))
+
 
 class EphemeralCleanupAndHttpTests(unittest.TestCase):
     def setUp(self):
@@ -182,7 +216,7 @@ class EphemeralCleanupAndHttpTests(unittest.TestCase):
         created_dirs: list[Path] = []
         payload = b"FAKE_MP4_DATA_" * 5000
 
-        def fake_run(url, mode, quality, audio_format, job_dir):
+        def fake_run(url, mode, quality, audio_format, job_dir, cookies_path=None):
             created_dirs.append(job_dir)
             out_file = job_dir / "out" / "media.mp4"
             out_file.write_bytes(payload)
@@ -226,7 +260,7 @@ class EphemeralCleanupAndHttpTests(unittest.TestCase):
         created_dirs: list[Path] = []
         payload = b"X" * (600 * 1024)
 
-        def fake_run(url, mode, quality, audio_format, job_dir):
+        def fake_run(url, mode, quality, audio_format, job_dir, cookies_path=None):
             created_dirs.append(job_dir)
             out_file = job_dir / "out" / "media.mp4"
             out_file.write_bytes(payload)
@@ -253,7 +287,7 @@ class EphemeralCleanupAndHttpTests(unittest.TestCase):
     def test_failed_download_deletes_temp_dir_and_preserves_input(self):
         created_dirs: list[Path] = []
 
-        def fake_fail(url, mode, quality, audio_format, job_dir):
+        def fake_fail(url, mode, quality, audio_format, job_dir, cookies_path=None):
             created_dirs.append(job_dir)
             (job_dir / "out" / "partial.part").write_bytes(b"123")
             raise RuntimeError("No video-only stream is available at or below 1440p for this link.")
@@ -319,7 +353,7 @@ class EphemeralCleanupAndHttpTests(unittest.TestCase):
         created_dirs: list[Path] = []
         payload = b"WAITRESS_STREAM_CHUNK_" * 4000
 
-        def fake_run(url, mode, quality, audio_format, job_dir):
+        def fake_run(url, mode, quality, audio_format, job_dir, cookies_path=None):
             created_dirs.append(job_dir)
             out_file = job_dir / "out" / "media.mp4"
             out_file.write_bytes(payload)
@@ -365,6 +399,93 @@ class EphemeralCleanupAndHttpTests(unittest.TestCase):
         finally:
             server.close()
             thread.join(timeout=3)
+
+    def test_ephemeral_cookies_shredded_before_streaming_and_on_error(self):
+        import io
+
+        cookie_data = (
+            b"# Netscape HTTP Cookie File\n"
+            b".example.com\tTRUE\t/\tTRUE\t1900000000\tSESSION\tsupersecret\n"
+        )
+        seen: dict = {}
+        payload = b"COOKIE_MEDIA_OK" * 200
+
+        def fake_run(url, mode, quality, audio_format, job_dir, cookies_path=None):
+            seen["job_dir"] = job_dir
+            seen["cookies_path"] = cookies_path
+            seen["existed_during_run"] = cookies_path is not None and cookies_path.is_file()
+            seen["contents_matched"] = cookies_path.read_bytes() == cookie_data
+            out_file = job_dir / "out" / "media.mp4"
+            out_file.write_bytes(payload)
+            return out_file, "Cookies Clip"
+
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with (
+            mock.patch("app.socket.getaddrinfo", return_value=fake_info),
+            mock.patch("app.find_ffmpeg_path", return_value="/usr/bin/ffmpeg"),
+            mock.patch("app.run_ytdlp_download", side_effect=fake_run),
+        ):
+            r = self.client.post(
+                "/download",
+                data={
+                    "url": "https://example.com/v",
+                    "mode": "both",
+                    "quality": "720",
+                    "cookies_file": (io.BytesIO(cookie_data), "cookies.txt"),
+                },
+                content_type="multipart/form-data",
+                buffered=False,
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(seen["existed_during_run"])
+            self.assertTrue(seen["contents_matched"])
+            # Cookies must ALREADY be gone even before the HTTP body finishes streaming.
+            self.assertFalse(seen["cookies_path"].exists())
+            body = r.get_data()
+            r.close()
+        self.assertEqual(body, payload)
+        self.assertFalse(seen["job_dir"].exists())
+
+        # Failure path must also shred & delete cookies.txt.
+        failed_paths: dict = {}
+
+        def fake_fail(url, mode, quality, audio_format, job_dir, cookies_path=None):
+            failed_paths["dir"] = job_dir
+            failed_paths["cookies"] = cookies_path
+            raise RuntimeError("Sign in to confirm you're not a bot")
+
+        with (
+            mock.patch("app.socket.getaddrinfo", return_value=fake_info),
+            mock.patch("app.run_ytdlp_download", side_effect=fake_fail),
+        ):
+            r2 = self.client.post(
+                "/download",
+                data={
+                    "url": "https://example.com/v",
+                    "mode": "audio",
+                    "audio_format": "best",
+                    "cookies_file": (io.BytesIO(cookie_data), "cookies.txt"),
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(r2.status_code, 502)
+        self.assertFalse(failed_paths["cookies"].exists())
+        self.assertFalse(failed_paths["dir"].exists())
+
+        # Invalid cookies upload must be rejected cleanly with 400.
+        with mock.patch("app.socket.getaddrinfo", return_value=fake_info):
+            r3 = self.client.post(
+                "/download",
+                data={
+                    "url": "https://example.com/v",
+                    "mode": "both",
+                    "quality": "720",
+                    "cookies_file": (io.BytesIO(b"random garbage"), "bad.txt"),
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(r3.status_code, 400)
+        self.assertIn("Netscape cookies.txt", r3.get_data(as_text=True))
 
 
 if __name__ == "__main__":
