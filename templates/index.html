@@ -23,7 +23,7 @@
 
       <div class="alert alert-status" role="status" aria-live="polite" id="status-banner" hidden></div>
 
-      <form method="post" action="{{ url_for('download') }}" id="download-form" novalidate>
+      <form method="post" action="{{ url_for('download') }}" id="download-form" enctype="multipart/form-data" novalidate>
         <input type="hidden" name="download_token" id="download-token" value="{{ download_token }}">
 
         <div class="field">
@@ -81,6 +81,19 @@
           </select>
           <p class="hint">Original format skips transcoding for faster downloads.</p>
         </div>
+
+        <details class="optional-panel" id="cookies-panel">
+          <summary>Optional: Download with cookies.txt (if normal download fails)</summary>
+          <div class="optional-body">
+            <label for="cookies_file">Netscape cookies.txt file (max 512 KB)</label>
+            <input type="file" id="cookies_file" name="cookies_file" accept=".txt,text/plain">
+            <p class="hint">
+              Leave empty for normal public downloads. If a site blocks the server request with a sign-in or bot check,
+              you can attach your own exported <code>cookies.txt</code> for this single download only.
+              It is overwritten and deleted immediately after <code>yt-dlp</code> finishes (or fails) and is never saved or logged.
+            </p>
+          </div>
+        </details>
 
         {% if not has_ffmpeg %}
         <p class="notice">Note: FFmpeg is not currently detected on this server. High-resolution merging and audio conversion require FFmpeg; pre-combined streams and original audio remain available.</p>
