@@ -171,6 +171,28 @@ class CommandBuilderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             web_app.validate_cookies_bytes(b"a" * (web_app.MAX_COOKIES_BYTES + 1))
 
+    def test_friendly_ytdlp_error_details(self):
+        msg = web_app.friendly_ytdlp_error(
+            "ERROR: [youtube] abc123: Video unavailable. This content isn't available, try again later.",
+            "",
+            "both",
+            720,
+            used_cookies=True,
+        )
+        self.assertIn("datacenter IP", msg)
+        self.assertIn("ERROR: [youtube] abc123", msg)
+
+        msg_non404 = web_app.friendly_ytdlp_error(
+            "ERROR: Failed with code 1404", "", "both", 720, used_cookies=False
+        )
+        self.assertNotIn("has been removed", msg_non404)
+        self.assertIn("1404", msg_non404)
+
+        msg_404 = web_app.friendly_ytdlp_error(
+            "ERROR: HTTP Error 404: Not Found", "", "both", 720, used_cookies=False
+        )
+        self.assertIn("unavailable or has been removed", msg_404)
+
 
 class EphemeralCleanupAndHttpTests(unittest.TestCase):
     def setUp(self):

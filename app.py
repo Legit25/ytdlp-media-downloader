@@ -420,6 +420,10 @@ def friendly_ytdlp_error(
     used_cookies: bool = False,
 ) -> str:
     combined = (stderr + "\n" + stdout).lower()
+    raw_lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+    error_lines = [ln for ln in raw_lines if ln.upper().startswith("ERROR:")]
+    detail = redact_error(error_lines[-1] if error_lines else (raw_lines[-1] if raw_lines else ""))
+
     if "larger than max-filesize" in combined or "file is larger than" in combined:
         return f"This file exceeds the server's {MAX_FILESIZE_MB} MB limit. Try a lower resolution."
     if "requested format is not available" in combined:
@@ -442,17 +446,34 @@ def friendly_ytdlp_error(
             "If the normal download does not work, expand 'Optional: Download with cookies' below "
             "and attach a temporary cookies.txt file (it is deleted immediately after)."
         )
+    if "this content isn't available" in combined or "page needs to be reloaded" in combined:
+        hint = (
+            " YouTube often shows this when cookies are expired, rotated, or used from a datacenter IP."
+            if used_cookies
+            else ""
+        )
+        return f"The source site did not serve this media.{hint}" + (f" ({detail})" if detail else "")
     if "private video" in combined or "login" in combined or "members-only" in combined or "age-restricted" in combined:
         if used_cookies:
-            return "The uploaded cookies did not grant access to this media. Check that the cookies are current and authorized."
+            return (
+                "The uploaded cookies did not grant access to this media. "
+                "Check that the cookies are current and authorized."
+                + (f" ({detail})" if detail else "")
+            )
         return (
             "This media requires sign-in or is restricted. "
             "You can optionally upload a temporary cookies.txt below for media your account can view."
         )
     if "unsupported url" in combined:
         return "This URL is not supported by yt-dlp."
-    if "video unavailable" in combined or "has been removed" in combined or "404" in combined:
-        return "The media is unavailable or has been removed."
+    if "video unavailable" in combined or "has been removed" in combined or "http error 404" in combined:
+        base_msg = "The media is unavailable or has been removed."
+        if used_cookies:
+            base_msg = (
+                "The source site reported this media as unavailable "
+                "(this can also happen if uploaded cookies are stale, mismatched, or blocked from the server IP)."
+            )
+        return base_msg + (f" ({detail})" if detail else "")
     if "timed out" in combined or "timeout" in combined:
         return "The source site timed out. Please try again later."
     if "429" in combined or "too many requests" in combined or "rate limit" in combined:
@@ -460,8 +481,7 @@ def friendly_ytdlp_error(
     if "ffmpeg" in combined:
         return "FFmpeg is required to process or merge this selection on the server."
 
-    detail = redact_error(stderr.splitlines()[-1] if stderr.strip() else "Download failed.")
-    return f"Download failed: {detail}"
+    return f"Download failed: {detail or 'Download failed.'}"
 
 
 # ---------------------------------------------------------------------------
@@ -766,6 +786,7 @@ def create_app() -> Flask:
                 "status": "ok",
                 "yt_dlp": bool(find_ytdlp_cmd()),
                 "ffmpeg": bool(find_ffmpeg_path()),
+                "deno": bool(shutil.which("deno")),
                 "storage_policy": "ephemeral-immediate-delete",
                 "active_downloads": active_count,
                 "max_filesize_mb": MAX_FILESIZE_MB,

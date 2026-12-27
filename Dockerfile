@@ -1,3 +1,5 @@
+FROM denoland/deno:bin AS deno
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -8,11 +10,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MAX_CONCURRENT_DOWNLOADS=2 \
     DOWNLOAD_TIMEOUT_SECONDS=300
 
-# ffmpeg is required by yt-dlp to merge separate video/audio streams (e.g. 1080p/1440p)
-# and to convert extracted audio (MP3/M4A/Opus).
+# ffmpeg merges separate video/audio streams (720p-1440p) and converts audio.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# Deno JS runtime is used by yt-dlp (+ yt-dlp-ejs from yt-dlp[default]) for YouTube extraction.
+COPY --from=deno /deno /usr/local/bin/deno
+RUN chmod 755 /usr/local/bin/deno
 
 WORKDIR /app
 
