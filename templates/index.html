@@ -1,1 +1,101 @@
-<!-- placeholder -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Media Downloader</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <p class="eyebrow">yt-dlp Web Utility</p>
+      <h1>Media Downloader</h1>
+      <p class="subtitle">Download public audio, video, or combined media (144p&ndash;1440p). All server files and caches are deleted immediately after each download.</p>
+    </header>
+
+    <section class="card" aria-label="Download form">
+      {% if error %}
+      <div class="alert alert-error" role="alert" id="server-error">
+        {{ error }}
+      </div>
+      {% endif %}
+
+      <div class="alert alert-status" role="status" aria-live="polite" id="status-banner" hidden></div>
+
+      <form method="post" action="{{ url_for('download') }}" id="download-form" novalidate>
+        <input type="hidden" name="download_token" id="download-token" value="{{ download_token }}">
+
+        <div class="field">
+          <label for="url">Media URL</label>
+          <input
+            type="url"
+            id="url"
+            name="url"
+            value="{{ url_value }}"
+            placeholder="https://example.com/watch?v=..."
+            autocomplete="off"
+            spellcheck="false"
+            required
+          >
+        </div>
+
+        <fieldset class="field">
+          <legend>Download Type</legend>
+          <div class="radio-grid">
+            <label class="radio-card">
+              <input type="radio" name="mode" value="both" {% if mode_value == 'both' %}checked{% endif %}>
+              <span class="radio-title">Video + Audio</span>
+              <span class="radio-desc">Combined file</span>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="mode" value="video" {% if mode_value == 'video' %}checked{% endif %}>
+              <span class="radio-title">Video Only</span>
+              <span class="radio-desc">Silent video track</span>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="mode" value="audio" {% if mode_value == 'audio' %}checked{% endif %}>
+              <span class="radio-title">Audio Only</span>
+              <span class="radio-desc">Sound track only</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="field" id="quality-group">
+          <label for="quality">Maximum Video Quality</label>
+          <select id="quality" name="quality">
+            {% for q in qualities %}
+            <option value="{{ q }}" {% if quality_value == q|string %}selected{% endif %}>{{ q }}p</option>
+            {% endfor %}
+          </select>
+          <p class="hint">Selects the best available stream up to the chosen resolution (144p&ndash;1440p).</p>
+        </div>
+
+        <div class="field" id="audio-group" hidden>
+          <label for="audio_format">Audio Format</label>
+          <select id="audio_format" name="audio_format">
+            <option value="best" {% if audio_format_value == 'best' %}selected{% endif %}>Best Available (Original)</option>
+            <option value="mp3" {% if audio_format_value == 'mp3' %}selected{% endif %} {% if not has_ffmpeg %}disabled{% endif %}>MP3{% if not has_ffmpeg %} (requires FFmpeg){% endif %}</option>
+            <option value="m4a" {% if audio_format_value == 'm4a' %}selected{% endif %} {% if not has_ffmpeg %}disabled{% endif %}>M4A{% if not has_ffmpeg %} (requires FFmpeg){% endif %}</option>
+            <option value="opus" {% if audio_format_value == 'opus' %}selected{% endif %} {% if not has_ffmpeg %}disabled{% endif %}>Opus{% if not has_ffmpeg %} (requires FFmpeg){% endif %}</option>
+          </select>
+          <p class="hint">Original format skips transcoding for faster downloads.</p>
+        </div>
+
+        {% if not has_ffmpeg %}
+        <p class="notice">Note: FFmpeg is not currently detected on this server. High-resolution merging and audio conversion require FFmpeg; pre-combined streams and original audio remain available.</p>
+        {% endif %}
+
+        <button type="submit" class="submit-btn" id="submit-btn">Download Media</button>
+      </form>
+    </section>
+
+    <footer class="footer">
+      <p><strong>Zero retention:</strong> No download history, cookies, or cached media are kept. Temporary files are removed immediately after transfer (max {{ max_filesize_mb }} MB per file).</p>
+      <p>Use only with publicly accessible media you are authorized to download.</p>
+    </footer>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</body>
+</html>
