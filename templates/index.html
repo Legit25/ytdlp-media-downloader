@@ -14,6 +14,16 @@
       <p class="subtitle">Download public audio, video, or combined media (144p&ndash;1440p). All server files and caches are deleted immediately after each download.</p>
     </header>
 
+    {% if bandwidth %}
+    <aside class="quota-card{% if bandwidth.low %} quota-low{% endif %}" aria-label="Monthly bandwidth usage">
+      <div class="quota-top">
+        <span class="quota-title">Monthly bandwidth ({{ bandwidth.month_label }})</span>
+        <span class="quota-numbers"><strong>{{ bandwidth.remaining_label }} left</strong> &middot; {{ bandwidth.used_label }} / {{ bandwidth.limit_label }} used</span>
+      </div>
+      <progress class="quota-bar" value="{{ bandwidth.percent }}" max="100" aria-label="{{ bandwidth.percent }}% of monthly bandwidth used"></progress>
+    </aside>
+    {% endif %}
+
     <section class="card" aria-label="Download form">
       {% if error %}
       <div class="alert alert-error" role="alert" id="server-error">
