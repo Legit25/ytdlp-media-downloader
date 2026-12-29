@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin &mdash; Media Downloader</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <p class="eyebrow">Administration</p>
+      <h1>Shared Cookies Manager</h1>
+      <p class="subtitle">Manage the optional server-side <code>cookies.txt</code> used automatically for downloads. Downloaded media and caches are still deleted immediately after every request.</p>
+    </header>
+
+    <section class="card" aria-label="Admin panel">
+      {% if error %}
+      <div class="alert alert-error" role="alert">{{ error }}</div>
+      {% endif %}
+
+      {% if notice %}
+      <div class="alert alert-success" role="status">{{ notice }}</div>
+      {% endif %}
+
+      {% if not configured %}
+      <div class="notice">
+        <strong>Admin login is not configured yet.</strong><br>
+        Set <code>ADMIN_USERNAME</code> and <code>ADMIN_PASSWORD</code> in your host's Environment Variables
+        (for example, Render &rarr; <em>Environment</em>), then redeploy. No default password is built into this app.
+      </div>
+      <a class="link-btn" href="{{ url_for('index') }}">&larr; Back to Media Downloader</a>
+
+      {% elif not authenticated %}
+      <form method="post" action="{{ url_for('admin_login') }}" autocomplete="on">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+        <div class="field">
+          <label for="username">Username</label>
+          <input type="text" id="username" name="username" autocomplete="username" required autofocus>
+        </div>
+
+        <div class="field">
+          <label for="password">Password</label>
+          <input type="password" id="password" name="password" autocomplete="current-password" required>
+        </div>
+
+        <button type="submit" class="submit-btn">Sign In</button>
+      </form>
+      <p class="admin-back"><a href="{{ url_for('index') }}">&larr; Back to Media Downloader</a></p>
+
+      {% else %}
+      <div class="status-box">
+        <div class="status-header">
+          <span class="status-label">Shared cookies status</span>
+          {% if cookie_status and cookie_status.active %}
+          <span class="badge badge-active">Active</span>
+          {% else %}
+          <span class="badge badge-inactive">Not set</span>
+          {% endif %}
+        </div>
+        {% if cookie_status and cookie_status.active %}
+        <dl class="meta-grid">
+          <div><dt>Cookie entries</dt><dd>{{ cookie_status.entry_count }}</dd></div>
+          <div><dt>File size</dt><dd>{{ "%.1f"|format(cookie_status.size_bytes / 1024) }} KB</dd></div>
+          <div><dt>Updated (UTC)</dt><dd>{{ cookie_status.updated_at }}</dd></div>
+          <div><dt>Source</dt><dd>{{ cookie_status.source }}</dd></div>
+        </dl>
+        <p class="hint">Cookie contents are never displayed back in this panel. Every download receives a temporary isolated copy that is overwritten and deleted as soon as <code>yt-dlp</code> exits.</p>
+        {% else %}
+        <p class="hint">No server-side cookies are currently stored. Downloads run cookieless unless a visitor attaches their own temporary file.</p>
+        {% endif %}
+      </div>
+
+      <form method="post" action="{{ url_for('admin_upload_cookies') }}" enctype="multipart/form-data" class="admin-upload-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="cookies_file">Upload or replace Netscape <code>cookies.txt</code> (max {{ max_cookies_kb }} KB)</label>
+          <input type="file" id="cookies_file" name="cookies_file" accept=".txt,text/plain" required>
+          <p class="hint">Recommended: export from a <strong>secondary/spare account</strong>, not your primary Google account.</p>
+        </div>
+        <button type="submit" class="submit-btn">Save Cookies for All Downloads</button>
+      </form>
+
+      {% if cookie_status and cookie_status.active %}
+      <form method="post" action="{{ url_for('admin_delete_cookies') }}" class="admin-action-row">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="danger-btn">Delete Saved Cookies</button>
+      </form>
+      {% endif %}
+
+      <div class="notice admin-note">
+        <strong>Render free-tier note:</strong> Render's free disk is temporary, so uploaded cookies are cleared whenever the service sleeps, restarts, or redeploys.
+        {% if env_seed_set %}
+        <code>YTDLP_COOKIES_B64</code> is currently set and will be reloaded automatically on restart.
+        {% else %}
+        To auto-reload cookies after restarts, you can optionally set <code>YTDLP_COOKIES_B64</code> (base64-encoded <code>cookies.txt</code>) in Render &rarr; <em>Environment</em>.
+        {% endif %}
+      </div>
+
+      <div class="admin-footer-bar">
+        <a href="{{ url_for('index') }}">&larr; Back to Media Downloader</a>
+        <form method="post" action="{{ url_for('admin_logout') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="link-submit">Sign Out</button>
+        </form>
+      </div>
+      {% endif %}
+    </section>
+
+    <footer class="footer">
+      <p>Use only with authorized accounts and over HTTPS.</p>
+    </footer>
+  </main>
+</body>
+</html>
