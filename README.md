@@ -68,6 +68,8 @@ Open `http://127.0.0.1:8080`.
 | `ADMIN_PASSWORD` | *(unset)* | Password for `/admin` shared cookies upload page |
 | `ADMIN_SECRET_KEY` | *(random per boot)* | Signs admin session cookie across restarts |
 | `YTDLP_COOKIES_B64` | *(unset)* | Optional base64-encoded `cookies.txt` loaded on startup (survives free-tier restarts) |
+| `RENDER_API_KEY` | *(unset)* | Optional read-only Render API key to show monthly outbound bandwidth left on `/` (uses Render's auto-set `RENDER_SERVICE_ID`) |
+| `BANDWIDTH_LIMIT_GB` | `5` | Monthly outbound bandwidth cap shown in the usage meter (Render Hobby = `5`) |
 | `ADMIN_STATE_DIR` | *(OS temp)* | Directory for the `0600` admin-managed `cookies.txt` |
 | `YTDLP_PATH` | *(auto)* | Explicit path to `yt-dlp` binary |
 | `FFMPEG_LOCATION` | *(auto)* | Explicit path to `ffmpeg` binary or folder |

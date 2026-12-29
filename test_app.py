@@ -716,5 +716,62 @@ class AdminCookiesTests(unittest.TestCase):
             self.assertEqual(web_app.SHARED_COOKIES_PATH.read_bytes(), raw)
 
 
+class BandwidthMeterTests(unittest.TestCase):
+    def setUp(self):
+        web_app._BANDWIDTH_CACHE["data"] = None
+        web_app._BANDWIDTH_CACHE["expires_at"] = 0.0
+
+    def tearDown(self):
+        web_app._BANDWIDTH_CACHE["data"] = None
+        web_app._BANDWIDTH_CACHE["expires_at"] = 0.0
+
+    def test_bandwidth_hidden_when_unconfigured(self):
+        with mock.patch.dict(os.environ, {"RENDER_API_KEY": "", "RENDER_SERVICE_ID": ""}, clear=False):
+            self.assertIsNone(web_app.fetch_render_bandwidth())
+            app = web_app.create_app()
+            html = app.test_client().get("/").get_data(as_text=True)
+            self.assertNotIn("Monthly bandwidth", html)
+
+    def test_bandwidth_fetched_cached_and_rendered_without_inline_style(self):
+        import io
+        import json as _json
+
+        fake_payload = _json.dumps(
+            [
+                {
+                    "labels": [{"field": "resourceId", "value": "srv-demo"}],
+                    "values": [
+                        {"timestamp": "2026-12-01T00:00:00Z", "bytes": 750_000_000},
+                        {"timestamp": "2026-12-02T00:00:00Z", "bytes": 500_000_000},
+                    ],
+                }
+            ]
+        ).encode("utf-8")
+
+        class _FakeResp(io.BytesIO):
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *_a): self.close()
+
+        env = {"RENDER_API_KEY": "rnd_fake_key", "RENDER_SERVICE_ID": "srv-demo"}
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("app.urllib.request.urlopen", return_value=_FakeResp(fake_payload)) as m_open,
+        ):
+            app = web_app.create_app()
+            client = app.test_client()
+            html = client.get("/").get_data(as_text=True)
+            # Second call should hit the 5-minute in-memory cache.
+            _html2 = client.get("/").get_data(as_text=True)
+            self.assertEqual(m_open.call_count, 1)
+
+        self.assertIn("Monthly bandwidth", html)
+        self.assertIn("3.75 GB left", html)
+        self.assertIn("1.25 GB / 5 GB used", html)
+        self.assertIn('<progress class="quota-bar" value="25.0" max="100"', html)
+        self.assertNotIn("style=", html)
+        self.assertNotIn("rnd_fake_key", html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -31,6 +31,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -65,6 +68,9 @@ SHARED_COOKIES_PATH = ADMIN_STATE_DIR / "cookies.txt"
 SHARED_COOKIES_META_PATH = ADMIN_STATE_DIR / "cookies_meta.json"
 
 ADMIN_SESSION_TTL_SECONDS = max(300, int(os.getenv("ADMIN_SESSION_TTL_SECONDS", "3600")))
+BANDWIDTH_LIMIT_GB = max(0.1, float(os.getenv("BANDWIDTH_LIMIT_GB", "5")))
+BANDWIDTH_CACHE_TTL_SECONDS = max(30, int(os.getenv("BANDWIDTH_CACHE_TTL_SECONDS", "300")))
+RENDER_BANDWIDTH_API = "https://api.render.com/v1/metrics/bandwidth"
 MAX_LOGIN_FAILS_PER_IP = 5
 MAX_LOGIN_FAILS_GLOBAL = 25
 LOGIN_WINDOW_SECONDS = 900  # 15 minutes
@@ -79,6 +85,8 @@ _ACTIVE_DIRS: set[Path] = set()
 _ACTIVE_LOCK = threading.Lock()
 _COOKIES_LOCK = threading.Lock()
 _LOGIN_LOCK = threading.Lock()
+_BANDWIDTH_LOCK = threading.Lock()
+_BANDWIDTH_CACHE: dict = {"expires_at": 0.0, "data": None}
 _LOGIN_FAILS_BY_IP: dict[str, list[float]] = {}
 _LOGIN_FAILS_GLOBAL: list[float] = []
 _DOWNLOAD_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
@@ -642,6 +650,102 @@ def _is_admin_authenticated() -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# Monthly Render outbound bandwidth lookup (read-only, cached)
+# ---------------------------------------------------------------------------
+
+
+def _format_bandwidth_gb(gb: float) -> str:
+    if gb >= 1:
+        return f"{gb:.2f} GB"
+    mb = gb * 1000.0
+    if mb >= 1:
+        return f"{mb:.0f} MB"
+    return "0 MB"
+
+
+def _compute_bandwidth_summary(used_bytes: int, limit_gb: float, month_label: str) -> dict:
+    used_gb = max(0.0, used_bytes / 1e9)
+    remaining_gb = max(0.0, limit_gb - used_gb)
+    percent = min(100.0, (used_gb / limit_gb) * 100.0) if limit_gb > 0 else 0.0
+    return {
+        "used_bytes": int(max(0, used_bytes)),
+        "used_gb": used_gb,
+        "remaining_gb": remaining_gb,
+        "limit_gb": limit_gb,
+        "percent": round(percent, 1),
+        "used_label": _format_bandwidth_gb(used_gb),
+        "remaining_label": _format_bandwidth_gb(remaining_gb),
+        "limit_label": f"{limit_gb:g} GB",
+        "month_label": month_label,
+        "low": remaining_gb <= (limit_gb * 0.15),
+    }
+
+
+def fetch_render_bandwidth(now_dt: Optional[datetime] = None) -> Optional[dict]:
+    """Query Render's monthly outbound bandwidth API (returns None if unconfigured/unavailable)."""
+    api_key = os.getenv("RENDER_API_KEY", "").strip()
+    service_id = os.getenv("RENDER_SERVICE_ID", "").strip()
+    if not api_key or not service_id:
+        return None
+
+    now_ts = time.time()
+    with _BANDWIDTH_LOCK:
+        cached = _BANDWIDTH_CACHE.get("data")
+        if now_ts < float(_BANDWIDTH_CACHE.get("expires_at") or 0.0):
+            return cached
+
+    current = now_dt or datetime.now(timezone.utc)
+    month_start = current.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    query = urllib.parse.urlencode(
+        {
+            "startTime": month_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "endTime": current.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "resource": service_id,
+        }
+    )
+    req = urllib.request.Request(
+        f"{RENDER_BANDWIDTH_API}?{query}",
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="GET",
+    )
+    summary: Optional[dict] = None
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+                total_bytes = 0
+                if isinstance(payload, list):
+                    for series in payload:
+                        if not isinstance(series, dict):
+                            continue
+                        for point in series.get("values") or []:
+                            if not isinstance(point, dict):
+                                continue
+                            raw_val = point.get("bytes", point.get("value", 0))
+                            try:
+                                total_bytes += int(raw_val)
+                            except (TypeError, ValueError):
+                                continue
+                summary = _compute_bandwidth_summary(
+                    total_bytes,
+                    BANDWIDTH_LIMIT_GB,
+                    current.strftime("%B %Y"),
+                )
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        # Keep previous cached value briefly if Render API hiccups.
+        summary = cached
+
+    ttl = BANDWIDTH_CACHE_TTL_SECONDS if summary is not None else 60
+    with _BANDWIDTH_LOCK:
+        _BANDWIDTH_CACHE["data"] = summary
+        _BANDWIDTH_CACHE["expires_at"] = now_ts + ttl
+    return summary
+
+
 def redact_error(message: str) -> str:
     """Strip URLs, headers, tokens, cookies, and internal filesystem paths."""
     text = str(message or "").strip()
@@ -1021,6 +1125,7 @@ def create_app() -> Flask:
                 has_ffmpeg=has_ffmpeg,
                 max_filesize_mb=MAX_FILESIZE_MB,
                 download_token=secrets.token_hex(8),
+                bandwidth=fetch_render_bandwidth(),
             ),
             status_code,
         )
