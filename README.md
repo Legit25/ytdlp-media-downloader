@@ -64,9 +64,21 @@ Open `http://127.0.0.1:8080`.
 | `MAX_FILESIZE_MB` | `500` | Max file size allowed per download |
 | `MAX_CONCURRENT_DOWNLOADS` | `2` | Concurrent download limit |
 | `DOWNLOAD_TIMEOUT_SECONDS` | `300` | Subprocess timeout per request |
+| `ADMIN_USERNAME` | *(unset)* | Enables `/admin` login when set with `ADMIN_PASSWORD` |
+| `ADMIN_PASSWORD` | *(unset)* | Password for `/admin` shared cookies upload page |
+| `ADMIN_SECRET_KEY` | *(random per boot)* | Signs admin session cookie across restarts |
+| `YTDLP_COOKIES_B64` | *(unset)* | Optional base64-encoded `cookies.txt` loaded on startup (survives free-tier restarts) |
+| `ADMIN_STATE_DIR` | *(OS temp)* | Directory for the `0600` admin-managed `cookies.txt` |
 | `YTDLP_PATH` | *(auto)* | Explicit path to `yt-dlp` binary |
 | `FFMPEG_LOCATION` | *(auto)* | Explicit path to `ffmpeg` binary or folder |
 | `EPHEMERAL_ROOT` | *(OS temp)* | Base directory for per-request temp folders |
+
+### Admin shared cookies page (`/admin`)
+
+- Disabled (`503`) until both `ADMIN_USERNAME` and `ADMIN_PASSWORD` are set in environment variables (never hardcoded).
+- Allows uploading, replacing, or deleting a single Netscape `cookies.txt` used automatically by every download (copied into each job's temp dir and shredded immediately after `yt-dlp` exits so concurrent downloads never corrupt the master file).
+- Cookie contents are never displayed back in the admin page.
+- Recommend using a **secondary/spare account**. On Render's free tier, the filesystem is ephemeral, so uploaded files clear on sleep/restart/redeploy unless `YTDLP_COOKIES_B64` is also set.
 
 ## Notes & limitations
 

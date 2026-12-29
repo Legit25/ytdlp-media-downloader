@@ -13,8 +13,12 @@ Storage policy:
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import importlib.util
 import ipaddress
+import json
 import mimetypes
 import os
 import re
@@ -27,11 +31,12 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import quote, urlsplit
 
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, redirect, render_template, request, session, url_for
 
 # ---------------------------------------------------------------------------
 # Configuration (overridable via environment variables)
@@ -53,6 +58,17 @@ CACHE_ROOT = Path(
     os.getenv("EPHEMERAL_ROOT") or (Path(tempfile.gettempdir()) / "ytdlp_web_ephemeral")
 )
 
+ADMIN_STATE_DIR = Path(
+    os.getenv("ADMIN_STATE_DIR") or (Path(tempfile.gettempdir()) / "ytdlp_web_admin_state")
+)
+SHARED_COOKIES_PATH = ADMIN_STATE_DIR / "cookies.txt"
+SHARED_COOKIES_META_PATH = ADMIN_STATE_DIR / "cookies_meta.json"
+
+ADMIN_SESSION_TTL_SECONDS = max(300, int(os.getenv("ADMIN_SESSION_TTL_SECONDS", "3600")))
+MAX_LOGIN_FAILS_PER_IP = 5
+MAX_LOGIN_FAILS_GLOBAL = 25
+LOGIN_WINDOW_SECONDS = 900  # 15 minutes
+
 _WINDOWS_RESERVED = {
     "CON", "PRN", "AUX", "NUL",
     *{f"COM{i}" for i in range(1, 10)},
@@ -61,6 +77,10 @@ _WINDOWS_RESERVED = {
 
 _ACTIVE_DIRS: set[Path] = set()
 _ACTIVE_LOCK = threading.Lock()
+_COOKIES_LOCK = threading.Lock()
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_FAILS_BY_IP: dict[str, list[float]] = {}
+_LOGIN_FAILS_GLOBAL: list[float] = []
 _DOWNLOAD_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
 _NO_WINDOW_FLAG = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -398,6 +418,230 @@ def write_ephemeral_cookies(job_dir: Path, data: bytes) -> Path:
     return cookies_path
 
 
+# ---------------------------------------------------------------------------
+# Admin authentication & shared server-side cookies management
+# ---------------------------------------------------------------------------
+
+
+def _admin_credentials() -> tuple[str, str]:
+    username = os.getenv("ADMIN_USERNAME", "").strip()
+    password = os.getenv("ADMIN_PASSWORD", "")
+    return username, password
+
+
+def _is_admin_configured() -> bool:
+    username, password = _admin_credentials()
+    return bool(username and password)
+
+
+def _digest(value: str) -> bytes:
+    return hashlib.sha256(value.encode("utf-8")).digest()
+
+
+def _verify_admin_credentials(username: str, password: str) -> bool:
+    expected_user, expected_pass = _admin_credentials()
+    if not expected_user or not expected_pass:
+        return False
+    user_ok = hmac.compare_digest(_digest(username or ""), _digest(expected_user))
+    pass_ok = hmac.compare_digest(_digest(password or ""), _digest(expected_pass))
+    return user_ok and pass_ok
+
+
+def _client_ip_key() -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64] or "unknown"
+    return (request.remote_addr or "unknown")[:64]
+
+
+def _prune_timestamps(items: list[float], cutoff: float) -> list[float]:
+    return [ts for ts in items if ts >= cutoff]
+
+
+def _is_login_rate_limited(client_key: str) -> bool:
+    cutoff = time.time() - LOGIN_WINDOW_SECONDS
+    with _LOGIN_LOCK:
+        global_list = _prune_timestamps(_LOGIN_FAILS_GLOBAL, cutoff)
+        _LOGIN_FAILS_GLOBAL[:] = global_list
+        if len(global_list) >= MAX_LOGIN_FAILS_GLOBAL:
+            return True
+        ip_list = _prune_timestamps(_LOGIN_FAILS_BY_IP.get(client_key, []), cutoff)
+        if ip_list:
+            _LOGIN_FAILS_BY_IP[client_key] = ip_list
+        else:
+            _LOGIN_FAILS_BY_IP.pop(client_key, None)
+        return len(ip_list) >= MAX_LOGIN_FAILS_PER_IP
+
+
+def _record_login_failure(client_key: str) -> None:
+    now = time.time()
+    cutoff = now - LOGIN_WINDOW_SECONDS
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS_GLOBAL[:] = _prune_timestamps(_LOGIN_FAILS_GLOBAL, cutoff) + [now]
+        ip_list = _prune_timestamps(_LOGIN_FAILS_BY_IP.get(client_key, []), cutoff) + [now]
+        _LOGIN_FAILS_BY_IP[client_key] = ip_list
+
+
+def _clear_login_failures(client_key: str) -> None:
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS_BY_IP.pop(client_key, None)
+
+
+def _count_cookie_rows(data: bytes) -> int:
+    text = data.decode("utf-8", "replace")
+    count = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#") and not stripped.startswith("#HttpOnly_"):
+            continue
+        if len(line.split("\t")) >= 7:
+            count += 1
+    return count
+
+
+def _ensure_admin_state_dir() -> Path:
+    ADMIN_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(ADMIN_STATE_DIR, 0o700)
+    except OSError:
+        pass
+    return ADMIN_STATE_DIR
+
+
+def _save_shared_cookies(data: bytes, source: str = "Admin upload") -> dict:
+    """Atomically save validated cookies for server-wide downloads (owner-only 0600)."""
+    validated = validate_cookies_bytes(data)
+    if not validated:
+        raise ValueError("Please select a non-empty Netscape cookies.txt file.")
+    meta = {
+        "active": True,
+        "size_bytes": len(validated),
+        "entry_count": _count_cookie_rows(validated),
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "source": source,
+    }
+    with _COOKIES_LOCK:
+        state_dir = _ensure_admin_state_dir()
+        tmp_path = state_dir / f".cookies_{secrets.token_hex(6)}.tmp"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(validated)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, SHARED_COOKIES_PATH)
+        except Exception:
+            _shred_file(tmp_path)
+            raise
+        try:
+            os.chmod(SHARED_COOKIES_PATH, 0o600)
+        except OSError:
+            pass
+        meta_tmp = state_dir / f".meta_{secrets.token_hex(6)}.tmp"
+        meta_tmp.write_text(json.dumps(meta), encoding="utf-8")
+        os.replace(meta_tmp, SHARED_COOKIES_META_PATH)
+    return meta
+
+
+def _delete_shared_cookies() -> None:
+    with _COOKIES_LOCK:
+        _shred_file(SHARED_COOKIES_PATH)
+        try:
+            SHARED_COOKIES_META_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _get_shared_cookies_status() -> dict:
+    """Return non-sensitive metadata only (never exposes cookie contents)."""
+    with _COOKIES_LOCK:
+        if not SHARED_COOKIES_PATH.is_file():
+            return {"active": False, "size_bytes": 0, "entry_count": 0, "updated_at": "", "source": ""}
+        try:
+            if SHARED_COOKIES_META_PATH.is_file():
+                meta = json.loads(SHARED_COOKIES_META_PATH.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    meta["active"] = True
+                    return meta
+        except (OSError, ValueError):
+            pass
+        raw = SHARED_COOKIES_PATH.read_bytes()
+        return {
+            "active": True,
+            "size_bytes": len(raw),
+            "entry_count": _count_cookie_rows(raw),
+            "updated_at": datetime.fromtimestamp(
+                SHARED_COOKIES_PATH.stat().st_mtime, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "source": "Saved on server",
+        }
+
+
+def _load_shared_cookies_into_job(job_dir: Path) -> Optional[Path]:
+    """Copy master shared cookies into an isolated job_dir so yt-dlp never mutates the master."""
+    with _COOKIES_LOCK:
+        if not SHARED_COOKIES_PATH.is_file():
+            return None
+        try:
+            data = SHARED_COOKIES_PATH.read_bytes()
+        except OSError:
+            return None
+    if not data:
+        return None
+    return write_ephemeral_cookies(job_dir, data)
+
+
+def _seed_shared_cookies_from_env() -> None:
+    """Optionally seed shared cookies from YTDLP_COOKIES_B64 on startup."""
+    encoded = os.getenv("YTDLP_COOKIES_B64", "").strip()
+    if not encoded:
+        return
+    with _COOKIES_LOCK:
+        already_exists = SHARED_COOKIES_PATH.is_file()
+    if already_exists:
+        return
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+        _save_shared_cookies(decoded, source="Environment variable (YTDLP_COOKIES_B64)")
+    except Exception:
+        # Never log or echo raw cookie material on invalid env configuration.
+        return
+
+
+def _get_or_create_csrf() -> str:
+    token = session.get("csrf")
+    if not token or not isinstance(token, str):
+        token = secrets.token_hex(32)
+        session["csrf"] = token
+    return token
+
+
+def _verify_csrf() -> bool:
+    expected = session.get("csrf", "")
+    supplied = request.form.get("csrf_token", "")
+    if not expected or not supplied:
+        return False
+    return hmac.compare_digest(str(expected), str(supplied))
+
+
+def _is_admin_authenticated() -> bool:
+    if not _is_admin_configured():
+        return False
+    if not session.get("admin_ok"):
+        return False
+    exp = float(session.get("admin_exp") or 0)
+    if time.time() > exp:
+        session.pop("admin_ok", None)
+        session.pop("admin_exp", None)
+        return False
+    return True
+
+
 def redact_error(message: str) -> str:
     """Strip URLs, headers, tokens, cookies, and internal filesystem paths."""
     text = str(message or "").strip()
@@ -725,9 +969,17 @@ def create_app() -> Flask:
     app = Flask(__name__)
     # Allow form fields plus an optional cookies.txt upload (validated <= 512 KB).
     app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+    app.secret_key = os.getenv("ADMIN_SECRET_KEY") or secrets.token_hex(32)
+    app.config["SESSION_COOKIE_NAME"] = "ytdlp_admin"
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["SESSION_COOKIE_SECURE"] = (
+        os.getenv("SESSION_COOKIE_SECURE", "true" if os.getenv("RENDER") else "false").lower() == "true"
+    )
 
-    # Clean any leftovers from an earlier unclean shutdown.
+    # Clean any leftovers from an earlier unclean shutdown and seed optional env cookies.
     sweep_stale_dirs(max_age_seconds=0)
+    _seed_shared_cookies_from_env()
 
     @app.after_request
     def apply_security_headers(response: Response) -> Response:
@@ -773,9 +1025,107 @@ def create_app() -> Flask:
             status_code,
         )
 
+    def render_admin(
+        *,
+        error: str = "",
+        notice: str = "",
+        status_code: int = 200,
+    ) -> tuple[str, int]:
+        configured = _is_admin_configured()
+        authenticated = _is_admin_authenticated() if configured else False
+        return (
+            render_template(
+                "admin.html",
+                configured=configured,
+                authenticated=authenticated,
+                csrf_token=_get_or_create_csrf(),
+                error=error,
+                notice=notice,
+                cookie_status=_get_shared_cookies_status() if authenticated else None,
+                max_cookies_kb=MAX_COOKIES_BYTES // 1024,
+                env_seed_set=bool(os.getenv("YTDLP_COOKIES_B64", "").strip()),
+            ),
+            status_code,
+        )
+
     @app.get("/")
     def index():
         return render_home()
+
+    @app.get("/admin")
+    def admin():
+        if not _is_admin_configured():
+            return render_admin(status_code=503)
+        notice_code = request.args.get("notice", "")
+        notice_map = {
+            "saved": "Cookies uploaded and activated for all downloads.",
+            "deleted": "Saved cookies were overwritten and deleted from the server.",
+            "logged_out": "Signed out of the admin page.",
+        }
+        return render_admin(notice=notice_map.get(notice_code, ""))
+
+    @app.post("/admin/login")
+    def admin_login():
+        if not _is_admin_configured():
+            return render_admin(status_code=503)
+        if not _verify_csrf():
+            return render_admin(error="Session expired or invalid request token. Please try again.", status_code=403)
+        client_key = _client_ip_key()
+        if _is_login_rate_limited(client_key):
+            return render_admin(
+                error="Too many failed sign-in attempts. Please wait 15 minutes and try again.",
+                status_code=429,
+            )
+        username = request.form.get("username", "")
+        password = request.form.get("password", "")
+        if not _verify_admin_credentials(username, password):
+            _record_login_failure(client_key)
+            return render_admin(error="Invalid username or password.", status_code=401)
+
+        _clear_login_failures(client_key)
+        session.clear()
+        session["admin_ok"] = True
+        session["admin_exp"] = time.time() + ADMIN_SESSION_TTL_SECONDS
+        session["csrf"] = secrets.token_hex(32)
+        return redirect(url_for("admin"))
+
+    @app.post("/admin/logout")
+    def admin_logout():
+        if not _verify_csrf():
+            return render_admin(error="Invalid request token. Please refresh and try again.", status_code=403)
+        session.clear()
+        return redirect(url_for("admin", notice="logged_out"))
+
+    @app.post("/admin/cookies")
+    def admin_upload_cookies():
+        if not _is_admin_configured():
+            return render_admin(status_code=503)
+        if not _is_admin_authenticated():
+            return render_admin(error="Please sign in first.", status_code=401)
+        if not _verify_csrf():
+            return render_admin(error="Invalid request token. Please refresh and try again.", status_code=403)
+        uploaded = request.files.get("cookies_file")
+        if not uploaded or not (uploaded.filename or "").strip():
+            return render_admin(error="Please choose a Netscape cookies.txt file to upload.", status_code=400)
+        try:
+            raw_cookies = uploaded.read(MAX_COOKIES_BYTES + 1)
+            _save_shared_cookies(raw_cookies, source="Admin upload")
+        except ValueError as exc:
+            return render_admin(error=str(exc), status_code=400)
+        except OSError:
+            return render_admin(error="Could not save the cookies file on the server.", status_code=500)
+        return redirect(url_for("admin", notice="saved"))
+
+    @app.post("/admin/cookies/delete")
+    def admin_delete_cookies():
+        if not _is_admin_configured():
+            return render_admin(status_code=503)
+        if not _is_admin_authenticated():
+            return render_admin(error="Please sign in first.", status_code=401)
+        if not _verify_csrf():
+            return render_admin(error="Invalid request token. Please refresh and try again.", status_code=403)
+        _delete_shared_cookies()
+        return redirect(url_for("admin", notice="deleted"))
 
     @app.get("/health")
     def health():
@@ -863,6 +1213,9 @@ def create_app() -> Flask:
             if cookies_bytes:
                 cookies_path = write_ephemeral_cookies(job_dir, cookies_bytes)
                 cookies_bytes = b""
+            else:
+                # Copy admin-managed cookies into job_dir so concurrent runs never corrupt the master file.
+                cookies_path = _load_shared_cookies_into_job(job_dir)
             output_path, title = run_ytdlp_download(
                 url=url,
                 mode=mode,
@@ -871,7 +1224,7 @@ def create_app() -> Flask:
                 job_dir=job_dir,
                 cookies_path=cookies_path,
             )
-            # Shred cookies immediately once yt-dlp exits, even before streaming finishes.
+            # Shred per-job cookies copy immediately once yt-dlp exits, even before streaming finishes.
             if cookies_path is not None:
                 _shred_file(cookies_path)
             file_size = output_path.stat().st_size

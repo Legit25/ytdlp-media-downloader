@@ -510,5 +510,211 @@ class EphemeralCleanupAndHttpTests(unittest.TestCase):
         self.assertIn("Netscape cookies.txt", r3.get_data(as_text=True))
 
 
+class AdminCookiesTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_root = Path(tempfile.mkdtemp(prefix="ytdlp_admin_jobs_"))
+        self.admin_dir = Path(tempfile.mkdtemp(prefix="ytdlp_admin_state_"))
+        self.orig_root = web_app.CACHE_ROOT
+        self.orig_admin_dir = web_app.ADMIN_STATE_DIR
+        self.orig_cookies = web_app.SHARED_COOKIES_PATH
+        self.orig_meta = web_app.SHARED_COOKIES_META_PATH
+
+        web_app.CACHE_ROOT = self.temp_root
+        web_app.ADMIN_STATE_DIR = self.admin_dir
+        web_app.SHARED_COOKIES_PATH = self.admin_dir / "cookies.txt"
+        web_app.SHARED_COOKIES_META_PATH = self.admin_dir / "cookies_meta.json"
+        web_app._LOGIN_FAILS_BY_IP.clear()
+        web_app._LOGIN_FAILS_GLOBAL.clear()
+
+    def tearDown(self):
+        web_app.CACHE_ROOT = self.orig_root
+        web_app.ADMIN_STATE_DIR = self.orig_admin_dir
+        web_app.SHARED_COOKIES_PATH = self.orig_cookies
+        web_app.SHARED_COOKIES_META_PATH = self.orig_meta
+        web_app._LOGIN_FAILS_BY_IP.clear()
+        web_app._LOGIN_FAILS_GLOBAL.clear()
+        shutil.rmtree(self.temp_root, ignore_errors=True)
+        shutil.rmtree(self.admin_dir, ignore_errors=True)
+
+    @staticmethod
+    def _extract_csrf(html: str) -> str:
+        import re
+        match = re.search(r'name="csrf_token" value="([a-f0-9]+)"', html)
+        assert match is not None, "CSRF token missing from HTML"
+        return match.group(1)
+
+    def test_admin_fails_closed_when_unconfigured(self):
+        with mock.patch.dict(os.environ, {"ADMIN_USERNAME": "", "ADMIN_PASSWORD": ""}, clear=False):
+            app = web_app.create_app()
+            client = app.test_client()
+            r = client.get("/admin")
+            self.assertEqual(r.status_code, 503)
+            self.assertIn("ADMIN_USERNAME", r.get_data(as_text=True))
+
+    def test_admin_auth_csrf_and_rate_limit(self):
+        env = {"ADMIN_USERNAME": "owner", "ADMIN_PASSWORD": "StrongPassword!123", "YTDLP_COOKIES_B64": ""}
+        with mock.patch.dict(os.environ, env, clear=False):
+            app = web_app.create_app()
+            client = app.test_client()
+
+            # Missing/invalid CSRF rejected
+            client.get("/admin")
+            bad_csrf = client.post("/admin/login", data={"username": "owner", "password": "StrongPassword!123", "csrf_token": "wrong"})
+            self.assertEqual(bad_csrf.status_code, 403)
+
+            # Unauthenticated upload rejected
+            html = client.get("/admin").get_data(as_text=True)
+            csrf = self._extract_csrf(html)
+            no_auth = client.post("/admin/cookies", data={"csrf_token": csrf})
+            self.assertEqual(no_auth.status_code, 401)
+
+            # Five bad logins trigger rate limit on next attempt
+            for _ in range(5):
+                r_bad = client.post("/admin/login", data={"username": "owner", "password": "wrong", "csrf_token": csrf})
+                self.assertEqual(r_bad.status_code, 401)
+            r_limited = client.post("/admin/login", data={"username": "owner", "password": "StrongPassword!123", "csrf_token": csrf})
+            self.assertEqual(r_limited.status_code, 429)
+
+    def test_admin_upload_applies_copy_to_public_downloads_and_deletes(self):
+        import io
+
+        master_cookies = (
+            b"# Netscape HTTP Cookie File\n"
+            b"#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tTOP_SECRET_VALUE\n"
+        )
+        visitor_cookies = (
+            b"# Netscape HTTP Cookie File\n"
+            b".example.com\tTRUE\t/\tTRUE\t1900000000\tVIS\tVISITOR_ONLY_VALUE\n"
+        )
+        env = {"ADMIN_USERNAME": "owner", "ADMIN_PASSWORD": "StrongPassword!123", "YTDLP_COOKIES_B64": ""}
+        with mock.patch.dict(os.environ, env, clear=False):
+            app = web_app.create_app()
+            admin_client = app.test_client()
+            public_client = app.test_client()
+
+            login_html = admin_client.get("/admin").get_data(as_text=True)
+            csrf = self._extract_csrf(login_html)
+            r_login = admin_client.post(
+                "/admin/login",
+                data={"username": "owner", "password": "StrongPassword!123", "csrf_token": csrf},
+                follow_redirects=True,
+            )
+            self.assertEqual(r_login.status_code, 200)
+            dash_html = r_login.get_data(as_text=True)
+            self.assertIn("Not set", dash_html)
+            dash_csrf = self._extract_csrf(dash_html)
+
+            r_up = admin_client.post(
+                "/admin/cookies",
+                data={
+                    "csrf_token": dash_csrf,
+                    "cookies_file": (io.BytesIO(master_cookies), "cookies.txt"),
+                },
+                content_type="multipart/form-data",
+                follow_redirects=True,
+            )
+            self.assertEqual(r_up.status_code, 200)
+            up_html = r_up.get_data(as_text=True)
+            self.assertIn("Active", up_html)
+            self.assertIn("Cookies uploaded and activated", up_html)
+            # Raw cookie values must NEVER appear on the admin page.
+            self.assertNotIn("TOP_SECRET_VALUE", up_html)
+
+            # Public visitor download automatically receives an isolated copy of admin cookies.
+            seen: dict = {}
+            fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+            def fake_run(url, mode, quality, audio_format, job_dir, cookies_path=None):
+                seen["cookies_path"] = cookies_path
+                seen["content"] = cookies_path.read_bytes() if cookies_path else None
+                seen["job_dir"] = job_dir
+                # Simulate yt-dlp rewriting its passed cookie file on exit.
+                if cookies_path is not None:
+                    cookies_path.write_bytes(b"MUTATED_BY_YTDLP")
+                out_file = job_dir / "out" / "media.mp4"
+                out_file.write_bytes(b"VIDEO_BYTES")
+                return out_file, "Shared Cookie Clip"
+
+            with (
+                mock.patch("app.socket.getaddrinfo", return_value=fake_info),
+                mock.patch("app.find_ffmpeg_path", return_value="/usr/bin/ffmpeg"),
+                mock.patch("app.run_ytdlp_download", side_effect=fake_run),
+            ):
+                r_dl = public_client.post(
+                    "/download",
+                    data={"url": "https://example.com/v", "mode": "both", "quality": "720"},
+                )
+            self.assertEqual(r_dl.status_code, 200)
+            self.assertEqual(r_dl.get_data(), b"VIDEO_BYTES")
+            self.assertEqual(seen["content"], master_cookies)
+            # Job copy must be deleted, master file must remain intact and unmutated.
+            self.assertFalse(seen["cookies_path"].exists())
+            self.assertFalse(seen["job_dir"].exists())
+            self.assertNotEqual(seen["cookies_path"], web_app.SHARED_COOKIES_PATH)
+            self.assertEqual(web_app.SHARED_COOKIES_PATH.read_bytes(), master_cookies)
+
+            # Per-request visitor cookie overrides admin cookie without changing master.
+            with (
+                mock.patch("app.socket.getaddrinfo", return_value=fake_info),
+                mock.patch("app.find_ffmpeg_path", return_value="/usr/bin/ffmpeg"),
+                mock.patch("app.run_ytdlp_download", side_effect=fake_run),
+            ):
+                r_override = public_client.post(
+                    "/download",
+                    data={
+                        "url": "https://example.com/v",
+                        "mode": "both",
+                        "quality": "720",
+                        "cookies_file": (io.BytesIO(visitor_cookies), "v.txt"),
+                    },
+                    content_type="multipart/form-data",
+                )
+            self.assertEqual(r_override.status_code, 200)
+            self.assertEqual(seen["content"], visitor_cookies)
+            self.assertEqual(web_app.SHARED_COOKIES_PATH.read_bytes(), master_cookies)
+
+            # Delete saved cookies -> subsequent download runs cookieless.
+            r_del = admin_client.post(
+                "/admin/cookies/delete",
+                data={"csrf_token": dash_csrf},
+                follow_redirects=True,
+            )
+            self.assertEqual(r_del.status_code, 200)
+            self.assertIn("Not set", r_del.get_data(as_text=True))
+            self.assertFalse(web_app.SHARED_COOKIES_PATH.exists())
+
+            with (
+                mock.patch("app.socket.getaddrinfo", return_value=fake_info),
+                mock.patch("app.find_ffmpeg_path", return_value="/usr/bin/ffmpeg"),
+                mock.patch("app.run_ytdlp_download", side_effect=fake_run),
+            ):
+                r_after = public_client.post(
+                    "/download",
+                    data={"url": "https://example.com/v", "mode": "both", "quality": "720"},
+                )
+            self.assertEqual(r_after.status_code, 200)
+            self.assertIsNone(seen["cookies_path"])
+
+            # Logout revokes session.
+            r_out = admin_client.post("/admin/logout", data={"csrf_token": dash_csrf}, follow_redirects=True)
+            self.assertEqual(r_out.status_code, 200)
+            self.assertIn("Sign In", r_out.get_data(as_text=True))
+            new_csrf = self._extract_csrf(r_out.get_data(as_text=True))
+            self.assertEqual(admin_client.post("/admin/cookies/delete", data={"csrf_token": new_csrf}).status_code, 401)
+
+    def test_env_seed_cookies_b64(self):
+        import base64
+
+        raw = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tENV_SEED\n"
+        encoded = base64.b64encode(raw).decode("ascii")
+        with mock.patch.dict(os.environ, {"YTDLP_COOKIES_B64": encoded}, clear=False):
+            web_app.create_app()
+            status = web_app._get_shared_cookies_status()
+            self.assertTrue(status["active"])
+            self.assertEqual(status["entry_count"], 1)
+            self.assertIn("YTDLP_COOKIES_B64", status["source"])
+            self.assertEqual(web_app.SHARED_COOKIES_PATH.read_bytes(), raw)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
